@@ -60,6 +60,8 @@ class PlaybookCLI(CLI):
                                  help="list all tasks that would be executed")
         self.parser.add_argument('--list-tags', dest='listtags', action='store_true',
                                  help="list all available tags")
+        self.parser.add_argument('--list-execution-plan', dest='list_execution_plan', action='store_true',
+                                 help="display detailed execution plan with play, role, task, tags, when conditions, target hosts and skip reasons")
         self.parser.add_argument('--step', dest='step', action='store_true',
                                  help="one-step-at-a-time: confirm each task before running")
         self.parser.add_argument('--start-at-task', dest='start_at_task',
@@ -84,6 +86,149 @@ class PlaybookCLI(CLI):
         self.validate_conflicts(options, runas_opts=True, fork_opts=True)
 
         return options
+
+    def _display_execution_plan(self, play, inventory, variable_manager, loader):
+        """Display detailed execution plan with play, role, task, tags, when conditions, target hosts and skip reasons."""
+
+        try:
+            host_list = ','.join(play.hosts)
+        except TypeError:
+            host_list = ''
+
+        playhosts = set(inventory.get_hosts(play.hosts))
+        check_mode = context.CLIARGS.get('check', False)
+
+        display.display("")
+        display.display("=" * 80)
+        display.display("EXECUTION PLAN")
+        display.display("=" * 80)
+        display.display("")
+        display.display("Play: %s" % (play.name or host_list))
+        display.display("  Host pattern: %s" % play.hosts)
+        display.display("  Target hosts (%d): %s" % (len(playhosts), ', '.join(str(h) for h in playhosts)))
+        display.display("  Play tags: [%s]" % ', '.join(play.tags))
+        if check_mode:
+            display.display("  Check mode: enabled")
+        display.display("")
+
+        all_vars = variable_manager.get_vars(play=play)
+
+        task_counter = 0
+        skipped_by_tags = 0
+        tasks_with_when = 0
+
+        def _analyze_skip_reasons(task, all_vars):
+            """Analyze potential skip reasons for a task."""
+            reasons = []
+
+            only_tags = set(context.CLIARGS.get('tags', [])) or frozenset(('all',))
+            skip_tags = set(context.CLIARGS.get('skip_tags', []))
+
+            task_tags = set(task.tags)
+            if 'always' in task_tags:
+                pass
+            elif 'never' in task_tags and 'never' not in only_tags:
+                reasons.append("tag 'never' is set and not explicitly requested")
+            else:
+                if only_tags != frozenset(('all',)):
+                    if not (task_tags & only_tags) and 'always' not in task_tags:
+                        reasons.append("tags do not match --tags filter")
+                if skip_tags:
+                    if task_tags & skip_tags:
+                        reasons.append("tags match --skip-tags filter")
+
+            if task.when:
+                reasons.append("has 'when' condition (evaluation requires runtime context)")
+
+            return reasons
+
+        def _process_block_for_plan(b, indent=0):
+            nonlocal task_counter, skipped_by_tags, tasks_with_when
+            result = []
+
+            for task in b.block:
+                if isinstance(task, Block):
+                    result.extend(_process_block_for_plan(task, indent + 2))
+                else:
+                    if task.action in C._ACTION_META and task.implicit:
+                        continue
+
+                    task_counter += 1
+                    skip_reasons = _analyze_skip_reasons(task, all_vars)
+
+                    if skip_reasons and any("tags" in r for r in skip_reasons):
+                        skipped_by_tags += 1
+                    if task.when:
+                        tasks_with_when += 1
+
+                    role_name = None
+                    if task._role:
+                        role_name = task._role.get_name()
+
+                    task_info = {
+                        'number': task_counter,
+                        'name': task.get_name() if task.name else task.action,
+                        'action': task.action,
+                        'role': role_name,
+                        'tags': list(task.tags),
+                        'when': task.when,
+                        'skip_reasons': skip_reasons,
+                        'indent': indent,
+                    }
+                    result.append(task_info)
+
+            return result
+
+        all_tasks = []
+        for block in play.compile():
+            all_tasks.extend(_process_block_for_plan(block))
+
+        if not all_tasks:
+            display.display("  No tasks to execute.")
+            display.display("")
+            return
+
+        display.display("  Tasks (%d total):" % task_counter)
+        display.display("")
+
+        for task_info in all_tasks:
+            indent_str = " " * (4 + task_info['indent'])
+            status_str = "[OK]" if not task_info['skip_reasons'] else "[SKIP]"
+
+            display.display("%s%s Task %d: %s" % (indent_str, status_str, task_info['number'], task_info['name']))
+
+            if task_info['role']:
+                display.display("%s         Role: %s" % (indent_str, task_info['role']))
+
+            display.display("%s       Action: %s" % (indent_str, task_info['action']))
+
+            if task_info['tags']:
+                display.display("%s         Tags: [%s]" % (indent_str, ', '.join(task_info['tags'])))
+
+            if task_info['when']:
+                when_str = ' '.join(str(w) for w in task_info['when'])
+                display.display("%s         When: %s" % (indent_str, when_str))
+
+            if task_info['skip_reasons']:
+                display.display("%s Skip reasons:" % indent_str)
+                for reason in task_info['skip_reasons']:
+                    display.display("%s   - %s" % (indent_str, reason))
+
+            display.display("")
+
+        display.display("-" * 80)
+        display.display("SUMMARY")
+        display.display("-" * 80)
+        display.display("")
+        display.display("  Total tasks: %d" % task_counter)
+        display.display("  Tasks likely skipped by tags: %d" % skipped_by_tags)
+        display.display("  Tasks with conditional 'when': %d" % tasks_with_when)
+        display.display("  Target hosts: %d" % len(playhosts))
+        if check_mode:
+            display.display("  Check mode: enabled (no changes will be made)")
+        display.display("")
+        display.display("=" * 80)
+        display.display("")
 
     def run(self):
 
@@ -129,7 +274,8 @@ class PlaybookCLI(CLI):
 
         # don't deal with privilege escalation or passwords when we don't need to
         if not (context.CLIARGS['listhosts'] or context.CLIARGS['listtasks'] or
-                context.CLIARGS['listtags'] or context.CLIARGS['syntax']):
+                context.CLIARGS['listtags'] or context.CLIARGS['syntax'] or
+                context.CLIARGS['list_execution_plan']):
             (sshpass, becomepass) = self.ask_passwords()
             passwords = {'conn_pass': sshpass, 'become_pass': becomepass}
 
@@ -220,6 +366,9 @@ class PlaybookCLI(CLI):
                             taskmsg += "      TASK TAGS: [%s]\n" % ', '.join(cur_tags)
 
                         display.display(taskmsg)
+
+                    if context.CLIARGS['list_execution_plan']:
+                        self._display_execution_plan(play, inventory, variable_manager, loader)
 
             return 0
         else:
