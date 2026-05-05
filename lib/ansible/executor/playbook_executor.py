@@ -53,8 +53,7 @@ class PlaybookExecutor:
         self._unreachable_hosts = dict()
 
         if context.CLIARGS.get('listhosts') or context.CLIARGS.get('listtasks') or \
-                context.CLIARGS.get('listtags') or context.CLIARGS.get('syntax') or \
-                context.CLIARGS.get('list_execution_plan'):
+                context.CLIARGS.get('listtags') or context.CLIARGS.get('syntax'):
             self._tqm = None
         else:
             self._tqm = TaskQueueManager(
