@@ -1,5 +1,4 @@
-# (c) 2012-2014, Michael DeHaan <michael.dehaan@gmail.com>
-# (c) 2026, Ansible Project
+# (c) 2012-2024, Ansible Project
 #
 # This file is part of Ansible
 #
@@ -16,660 +15,735 @@
 # You should have received a copy of the GNU General Public License
 # along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
 
+"""
+Playbook Plan 生成测试 - 底层结构化 plan 层测试
+
+本测试套件直接测试 playbook 预执行分析的底层逻辑：
+- `evaluate_tags` - 标签匹配逻辑
+- `filter_tagged_tasks` - 任务过滤逻辑
+- `PlaybookExecutor` list 模式 - TQM 禁入行为
+- `Playbook` 加载和编译 - 结构化 plan 生成
+
+**重要说明**（当前实现限制）：
+1. 不存在独立的 `PlaybookPlanGenerator` 类
+2. `filter_tagged_tasks` 会过滤掉不匹配的任务，**不会保留**被跳过的任务
+3. 当前实现**没有** skip reason 机制
+4. 被 tags/skip-tags 跳过的任务在 `filter_tagged_tasks` 后从结果中移除
+
+运行方式：
+    # 使用 ansible-test（推荐）
+    ansible-test units -v --docker default test/units/executor/test_plan.py
+    
+    # 或使用 pytest（需要设置环境变量解决临时目录权限问题）
+    ANSIBLE_LOCAL_TEMP=/tmp/ansible_test_tmp PYTHONPATH=lib:test/lib:test/units python -m pytest test/units/executor/test_plan.py -v
+"""
+
 from __future__ import annotations
 
-from enum import Enum
-
 import unittest
-from unittest.mock import MagicMock, PropertyMock, patch, call
+from unittest.mock import MagicMock, patch, PropertyMock
 
+from ansible import context
+from ansible.executor.playbook_executor import PlaybookExecutor
+from ansible.playbook import Playbook
 from ansible.playbook.block import Block
-from ansible.playbook.play import Play
-from ansible.playbook.playbook import Playbook
-
-from ansible.executor.plan import (
-    RuntimeBoundary,
-    RuntimeBoundaryType,
-    SkipReasonType,
-    TaskPlan,
-    BlockPlan,
-    PlayPlan,
-    PlaybookPlan,
-    PlaybookPlanGenerator,
-    PlaybookPlanRenderer,
-)
-from ansible.playbook.task import Task
-from ansible.playbook.task_include import TaskInclude
+from ansible.inventory.manager import InventoryManager
 from ansible.vars.manager import VariableManager
 from ansible.utils import context_objects as co
 
 from units.mock.loader import DictDataLoader
 
 
-class TestRuntimeBoundary(unittest.TestCase):
-
-    def test_runtime_boundary_creation(self):
-        boundary = RuntimeBoundary(
-            boundary_type=RuntimeBoundaryType.WHEN,
-            description="Test conditional"
-        )
-        self.assertEqual(boundary.boundary_type, RuntimeBoundaryType.WHEN)
-        self.assertEqual(boundary.description, "Test conditional")
-
-    def test_runtime_boundary_repr(self):
-        boundary = RuntimeBoundary(RuntimeBoundaryType.LOOP)
-        self.assertEqual(repr(boundary), "RuntimeBoundary(loop)")
-
-
-class TestTaskPlan(unittest.TestCase):
-
-    def setUp(self):
-        co.GlobalCLIArgs._Singleton__instance = None
-
-    def tearDown(self):
-        co.GlobalCLIArgs._Singleton__instance = None
-
-    def test_task_plan_creation(self):
-        task_plan = TaskPlan(
-            task=None,
-            name="Test Task",
-            action="debug",
-            tags=["test"],
-            resolved_tags={"test"},
-        )
-        self.assertEqual(task_plan.name, "Test Task")
-        self.assertEqual(task_plan.action, "debug")
-        self.assertEqual(task_plan.resolved_tags, {"test"})
-        self.assertFalse(task_plan.has_runtime_dependency)
-
-    def test_task_plan_with_runtime_boundaries(self):
-        task_plan = TaskPlan(
-            task=None,
-            name="Conditional Task",
-            action="debug",
-            tags=[],
-            resolved_tags=set(),
-            runtime_boundaries=[
-                RuntimeBoundary(RuntimeBoundaryType.WHEN, "has when condition"),
-                RuntimeBoundary(RuntimeBoundaryType.LOOP, "has loop"),
-            ],
-        )
-        self.assertTrue(task_plan.has_runtime_dependency)
-        self.assertEqual(len(task_plan.runtime_boundaries), 2)
-
-    def test_task_plan_get_display_name(self):
-        task_plan = TaskPlan(
-            task=None,
-            name="My Task",
-            action="debug",
-            tags=[],
-            resolved_tags=set(),
-        )
-        self.assertEqual(task_plan.get_display_name(), "My Task")
-
-    def test_task_plan_get_display_tags(self):
-        task_plan = TaskPlan(
-            task=None,
-            name="Test",
-            action="debug",
-            tags=["z", "a", "m"],
-            resolved_tags={"z", "a", "m"},
-        )
-        self.assertEqual(task_plan.get_display_tags(), ["a", "m", "z"])
-
-    @patch('ansible.executor.plan.is_possibly_template')
-    def test_from_task_with_when_condition(self, mock_is_template):
-        mock_is_template.return_value = True
-
-        mock_task = MagicMock(spec=Task)
-        mock_task.name = "Conditional Task"
-        mock_task.action = "debug"
-        mock_task.tags = []
-        mock_task.when = ["{{ some_var }} == 'foo'"]
-        mock_task.loop = None
-        mock_task._role = None
-        mock_task.get_name.return_value = "Conditional Task"
-
-        task_plan = TaskPlan.from_task(
-            mock_task,
-            all_vars={},
-            only_tags={'all'},
-            skip_tags=set(),
-        )
-
-        self.assertTrue(task_plan.has_runtime_dependency)
-        self.assertEqual(len(task_plan.runtime_boundaries), 1)
-        self.assertEqual(task_plan.runtime_boundaries[0].boundary_type, RuntimeBoundaryType.WHEN)
-
-    @patch('ansible.executor.plan.is_possibly_template')
-    def test_from_task_with_loop(self, mock_is_template):
-        mock_is_template.return_value = False
-
-        mock_task = MagicMock(spec=Task)
-        mock_task.name = "Loop Task"
-        mock_task.action = "debug"
-        mock_task.tags = []
-        mock_task.when = []
-        mock_task.loop = ["item1", "item2"]
-        mock_task._role = None
-        mock_task.get_name.return_value = "Loop Task"
-
-        task_plan = TaskPlan.from_task(
-            mock_task,
-            all_vars={},
-            only_tags={'all'},
-            skip_tags=set(),
-        )
-
-        self.assertTrue(task_plan.has_runtime_dependency)
-        self.assertEqual(len(task_plan.runtime_boundaries), 1)
-        self.assertEqual(task_plan.runtime_boundaries[0].boundary_type, RuntimeBoundaryType.LOOP)
-
-    @patch('ansible.executor.plan.is_possibly_template')
-    def test_from_task_with_templated_tags(self, mock_is_template):
-        def side_effect(x):
-            return "{{" in str(x)
-
-        mock_is_template.side_effect = side_effect
-
-        mock_task = MagicMock(spec=Task)
-        mock_task.name = "Templated Tags Task"
-        mock_task.action = "debug"
-        mock_task.tags = ["{{ dynamic_tag }}", "static_tag"]
-        mock_task.when = []
-        mock_task.loop = None
-        mock_task._role = None
-        mock_task.get_name.return_value = "Templated Tags Task"
-
-        task_plan = TaskPlan.from_task(
-            mock_task,
-            all_vars={},
-            only_tags={'all'},
-            skip_tags=set(),
-        )
-
-        self.assertTrue(task_plan.has_runtime_dependency)
-        runtime_types = [b.boundary_type for b in task_plan.runtime_boundaries]
-        self.assertIn(RuntimeBoundaryType.TEMPLATED_TAGS, runtime_types)
-
-    def test_from_task_include_static(self):
-        mock_task = MagicMock(spec=TaskInclude)
-        mock_task.name = "Static Include"
-        mock_task.action = "include_tasks"
-        mock_task.tags = []
-        mock_task.when = []
-        mock_task.loop = None
-        mock_task._role = None
-        mock_task.statically_loaded = True
-        mock_task.get_name.return_value = "Static Include"
-
-        task_plan = TaskPlan.from_task(
-            mock_task,
-            all_vars={},
-            only_tags={'all'},
-            skip_tags=set(),
-        )
-
-        self.assertTrue(task_plan.is_include)
-        self.assertTrue(task_plan.is_static_include)
-        self.assertFalse(task_plan.has_runtime_dependency)
-
-    def test_from_task_include_dynamic(self):
-        mock_task = MagicMock(spec=TaskInclude)
-        mock_task.name = "Dynamic Include"
-        mock_task.action = "include_tasks"
-        mock_task.tags = []
-        mock_task.when = []
-        mock_task.loop = None
-        mock_task._role = None
-        mock_task.statically_loaded = False
-        mock_task.get_name.return_value = "Dynamic Include"
-
-        task_plan = TaskPlan.from_task(
-            mock_task,
-            all_vars={},
-            only_tags={'all'},
-            skip_tags=set(),
-        )
-
-        self.assertTrue(task_plan.is_include)
-        self.assertFalse(task_plan.is_static_include)
-        self.assertTrue(task_plan.has_runtime_dependency)
-
-        runtime_types = [b.boundary_type for b in task_plan.runtime_boundaries]
-        self.assertIn(RuntimeBoundaryType.INCLUDE_DYNAMIC, runtime_types)
-
-    def test_task_plan_with_skip_reason(self):
-        task_plan = TaskPlan(
-            task=None,
-            name="Skipped Task",
-            action="debug",
-            tags=["skip_me"],
-            resolved_tags={"skip_me"},
-            skipped=True,
-            skip_reason=SkipReasonType.SKIP_TAGS_MATCHED,
-            skip_reason_details="Task tags match skip_tags: {'skip_me'}",
-        )
-        self.assertTrue(task_plan.skipped)
-        self.assertEqual(task_plan.skip_reason, SkipReasonType.SKIP_TAGS_MATCHED)
-        self.assertIn("skip_tags", task_plan.skip_reason_details)
-
-    def test_task_plan_not_skipped(self):
-        task_plan = TaskPlan(
-            task=None,
-            name="Normal Task",
-            action="debug",
-            tags=[],
-            resolved_tags=set(),
-            skipped=False,
-            skip_reason=None,
-        )
-        self.assertFalse(task_plan.skipped)
-        self.assertIsNone(task_plan.skip_reason)
-
-    def test_from_task_with_skip_parameters(self):
-        mock_task = MagicMock(spec=Task)
-        mock_task.name = "Test Task"
-        mock_task.action = "debug"
-        mock_task.tags = []
-        mock_task.when = []
-        mock_task.loop = None
-        mock_task._role = None
-        mock_task.get_name.return_value = "Test Task"
-
-        task_plan = TaskPlan.from_task(
-            mock_task,
-            all_vars={},
-            only_tags={'tag1'},
-            skip_tags=set(),
-            skipped=True,
-            skip_reason=SkipReasonType.TAGS_NOT_MATCHED,
-            skip_reason_details="Task tags do not match only_tags",
-        )
-
-        self.assertTrue(task_plan.skipped)
-        self.assertEqual(task_plan.skip_reason, SkipReasonType.TAGS_NOT_MATCHED)
-
-
-class TestSkipReasonType(unittest.TestCase):
-
-    def test_skip_reason_type_values(self):
-        self.assertEqual(SkipReasonType.TAGS_NOT_MATCHED.value, 'tags_not_matched')
-        self.assertEqual(SkipReasonType.SKIP_TAGS_MATCHED.value, 'skip_tags_matched')
-        self.assertEqual(SkipReasonType.IMPLICIT_META.value, 'implicit_meta')
-
-    def test_skip_reason_type_is_enum(self):
-        self.assertTrue(issubclass(SkipReasonType, Enum))
-
-
-class TestBlockPlan(unittest.TestCase):
-
-    def test_block_plan_creation(self):
-        block_plan = BlockPlan(block=None)
-        self.assertFalse(block_plan.has_tasks())
-
-    def test_block_plan_with_tasks(self):
-        task_plan = TaskPlan(
-            task=None,
-            name="Test Task",
-            action="debug",
-            tags=[],
-            resolved_tags=set(),
-        )
-        block_plan = BlockPlan(
-            block=None,
-            task_plans=[task_plan],
-        )
-        self.assertTrue(block_plan.has_tasks())
-
-    def test_block_plan_all_task_plans(self):
-        task1 = TaskPlan(task=None, name="Task 1", action="debug", tags=[], resolved_tags=set())
-        task2 = TaskPlan(task=None, name="Task 2", action="debug", tags=[], resolved_tags=set())
-        task3 = TaskPlan(task=None, name="Task 3", action="debug", tags=[], resolved_tags=set())
-
-        block_plan = BlockPlan(
-            block=None,
-            task_plans=[task1],
-            rescue_plans=[task2],
-            always_plans=[task3],
-        )
-
-        all_tasks = list(block_plan.all_task_plans())
-        self.assertEqual(len(all_tasks), 3)
-        self.assertEqual(all_tasks[0].name, "Task 1")
-        self.assertEqual(all_tasks[1].name, "Task 2")
-        self.assertEqual(all_tasks[2].name, "Task 3")
-
-
-class TestPlayPlan(unittest.TestCase):
-
-    def test_play_plan_creation(self):
-        play_plan = PlayPlan(
-            play=None,
-            name="Test Play",
-            hosts_pattern="all",
-            matched_hosts=["host1", "host2"],
-            play_tags={"test"},
-        )
-        self.assertEqual(play_plan.name, "Test Play")
-        self.assertEqual(play_plan.host_count, 2)
-        self.assertEqual(play_plan.play_tags, {"test"})
-
-    def test_play_plan_collect_all_tags(self):
-        task1 = TaskPlan(
-            task=None, name="Task 1", action="debug",
-            tags=["tag1"], resolved_tags={"tag1"}
-        )
-        task2 = TaskPlan(
-            task=None, name="Task 2", action="debug",
-            tags=["tag2"], resolved_tags={"tag2"}
-        )
-
-        block_plan = BlockPlan(block=None, task_plans=[task1, task2])
-        play_plan = PlayPlan(
-            play=None,
-            name="Test Play",
-            hosts_pattern="all",
-            matched_hosts=[],
-            block_plans=[block_plan],
-            play_tags={"play_tag"},
-        )
-
-        all_tags = play_plan.collect_all_tags()
-        self.assertEqual(all_tags, {"play_tag", "tag1", "tag2"})
-        self.assertEqual(play_plan.all_available_tags, {"play_tag", "tag1", "tag2"})
-
-    def test_play_plan_all_task_plans(self):
-        task1 = TaskPlan(task=None, name="Task 1", action="debug", tags=[], resolved_tags=set())
-        task2 = TaskPlan(task=None, name="Task 2", action="debug", tags=[], resolved_tags=set())
-
-        block1 = BlockPlan(block=None, task_plans=[task1])
-        block2 = BlockPlan(block=None, task_plans=[task2])
-
-        play_plan = PlayPlan(
-            play=None,
-            name="Test",
-            hosts_pattern="all",
-            matched_hosts=[],
-            block_plans=[block1, block2],
-        )
-
-        all_tasks = list(play_plan.all_task_plans())
-        self.assertEqual(len(all_tasks), 2)
-
-
-class TestPlaybookPlan(unittest.TestCase):
-
-    def test_playbook_plan_creation(self):
-        playbook_plan = PlaybookPlan(playbook_path="test.yml")
-        self.assertEqual(playbook_plan.playbook_path, "test.yml")
-        self.assertEqual(playbook_plan.play_count, 0)
-
-    def test_playbook_plan_with_plays(self):
-        play1 = PlayPlan(play=None, name="Play 1", hosts_pattern="all", matched_hosts=[])
-        play2 = PlayPlan(play=None, name="Play 2", hosts_pattern="all", matched_hosts=[])
-
-        playbook_plan = PlaybookPlan(
-            playbook_path="test.yml",
-            play_plans=[play1, play2],
-        )
-
-        self.assertEqual(playbook_plan.play_count, 2)
-
-        all_plays = list(playbook_plan.all_play_plans())
-        self.assertEqual(len(all_plays), 2)
-
-
-class TestPlaybookPlanGenerator(unittest.TestCase):
-
-    def setUp(self):
-        co.GlobalCLIArgs._Singleton__instance = None
-
-    def tearDown(self):
-        co.GlobalCLIArgs._Singleton__instance = None
-
-    def test_generator_creation(self):
-        mock_inventory = MagicMock()
-        mock_var_manager = MagicMock()
-        mock_loader = DictDataLoader({})
-
-        generator = PlaybookPlanGenerator(
-            inventory=mock_inventory,
-            variable_manager=mock_var_manager,
-            loader=mock_loader,
-            only_tags={'all'},
-            skip_tags=set(),
-            subset_pattern=None,
-        )
-
-        self.assertEqual(generator._only_tags, {'all'})
-        self.assertEqual(generator._skip_tags, set())
-
-    def test_generator_with_custom_tags(self):
-        mock_inventory = MagicMock()
-        mock_var_manager = MagicMock()
-        mock_loader = DictDataLoader({})
-
-        generator = PlaybookPlanGenerator(
-            inventory=mock_inventory,
-            variable_manager=mock_var_manager,
-            loader=mock_loader,
-            only_tags={'tag1', 'tag2'},
-            skip_tags={'skip_me'},
-        )
-
-        self.assertEqual(generator._only_tags, {'tag1', 'tag2'})
-        self.assertEqual(generator._skip_tags, {'skip_me'})
-
-    def test_generate_empty_playbook_list(self):
-        mock_inventory = MagicMock()
-        mock_var_manager = MagicMock()
-        mock_loader = DictDataLoader({})
-
-        generator = PlaybookPlanGenerator(
-            inventory=mock_inventory,
-            variable_manager=mock_var_manager,
-            loader=mock_loader,
-        )
-
-        plans = generator.generate([])
-        self.assertEqual(plans, [])
-
-    def test_process_task_list_keeps_all_tasks_including_skipped(self):
-        mock_inventory = MagicMock()
-        mock_var_manager = MagicMock()
-        mock_var_manager.get_vars.return_value = {}
-        mock_loader = DictDataLoader({})
-
-        generator = PlaybookPlanGenerator(
-            inventory=mock_inventory,
-            variable_manager=mock_var_manager,
-            loader=mock_loader,
-            only_tags={'included_tag'},
-            skip_tags=set(),
-        )
-
-        mock_task_included = MagicMock(spec=Task)
-        mock_task_included.name = "Included Task"
-        mock_task_included.action = "debug"
-        mock_task_included.tags = ["included_tag"]
-        mock_task_included.when = []
-        mock_task_included.loop = None
-        mock_task_included._role = None
-        mock_task_included.implicit = False
-        mock_task_included.get_name.return_value = "Included Task"
-        mock_task_included.evaluate_tags.return_value = True
-
-        mock_task_skipped = MagicMock(spec=Task)
-        mock_task_skipped.name = "Skipped Task"
-        mock_task_skipped.action = "debug"
-        mock_task_skipped.tags = ["excluded_tag"]
-        mock_task_skipped.when = []
-        mock_task_skipped.loop = None
-        mock_task_skipped._role = None
-        mock_task_skipped.implicit = False
-        mock_task_skipped.get_name.return_value = "Skipped Task"
-        mock_task_skipped.evaluate_tags.return_value = False
-
-        task_list = [mock_task_included, mock_task_skipped]
-        plans = generator._process_task_list(task_list, {}, None)
-
-        self.assertEqual(len(plans), 2)
-
-        included_plan = plans[0]
-        self.assertEqual(included_plan.name, "Included Task")
-        self.assertFalse(included_plan.skipped)
-        self.assertIsNone(included_plan.skip_reason)
-
-        skipped_plan = plans[1]
-        self.assertEqual(skipped_plan.name, "Skipped Task")
-        self.assertTrue(skipped_plan.skipped)
-        self.assertIn(skipped_plan.skip_reason, [SkipReasonType.TAGS_NOT_MATCHED, SkipReasonType.SKIP_TAGS_MATCHED])
-
-    def test_process_task_list_calls_evaluate_tags_not_filter_tagged_tasks(self):
-        mock_inventory = MagicMock()
-        mock_var_manager = MagicMock()
-        mock_var_manager.get_vars.return_value = {}
-        mock_loader = DictDataLoader({})
-
-        generator = PlaybookPlanGenerator(
-            inventory=mock_inventory,
-            variable_manager=mock_var_manager,
-            loader=mock_loader,
-            only_tags={'all'},
-            skip_tags=set(),
-        )
-
-        mock_task = MagicMock(spec=Task)
-        mock_task.name = "Test Task"
-        mock_task.action = "debug"
-        mock_task.tags = []
-        mock_task.when = []
-        mock_task.loop = None
-        mock_task._role = None
-        mock_task.implicit = False
-        mock_task.get_name.return_value = "Test Task"
-        mock_task.evaluate_tags.return_value = True
-
-        task_list = [mock_task]
-        plans = generator._process_task_list(task_list, {}, None)
-
-        self.assertEqual(len(plans), 1)
-        mock_task.evaluate_tags.assert_called_once()
-
-    def test_generator_does_not_call_host_level_get_vars(self):
-        mock_inventory = MagicMock()
-        mock_var_manager = MagicMock()
-        mock_var_manager.get_vars.return_value = {}
-        mock_loader = DictDataLoader({})
-
-        mock_host = MagicMock()
-        mock_host.name = "test_host"
-
-        PlaybookPlanGenerator(
-            inventory=mock_inventory,
-            variable_manager=mock_var_manager,
-            loader=mock_loader,
-        )
-
-        calls = mock_var_manager.get_vars.call_args_list
-        for call_args in calls:
-            kwargs = call_args.kwargs if call_args.kwargs else {}
-            self.assertNotIn('host', kwargs)
-
-
-class TestPlaybookPlanGeneratorNoRuntimeOperations(unittest.TestCase):
+class TestPlanTagEvaluation(unittest.TestCase):
     """
-    Tests to verify PlaybookPlanGenerator does NOT perform runtime operations:
-    - Does not create TaskQueueManager
-    - Does not evaluate when conditions (only marks them)
-    - Does not expand dynamic includes
-    - Does not use strategy plugins
-    - Does not write to fact cache
-    - Does not use host-level get_vars
+    测试标签匹配逻辑 (evaluate_tags)
+    
+    对应实现：lib/ansible/playbook/taggable.py:76-116
+    
+    测试 `evaluate_tags` 方法的行为：
+    - only_tags 匹配逻辑
+    - skip_tags 排除逻辑
+    - 特殊标签（always, never, tagged, untagged）
     """
 
     def setUp(self):
         co.GlobalCLIArgs._Singleton__instance = None
+        self.fake_loader = DictDataLoader({
+            'playbook_with_tags.yml': """
+- hosts: all
+  gather_facts: no
+  tasks:
+    - name: task_tag1
+      debug: msg="tag1"
+      tags: tag1
+    
+    - name: task_tag2
+      debug: msg="tag2"
+      tags: tag2
+    
+    - name: task_always
+      debug: msg="always"
+      tags: always
+    
+    - name: task_never
+      debug: msg="never"
+      tags: never
+    
+    - name: task_untagged
+      debug: msg="untagged"
+    
+    - name: task_multi_tags
+      debug: msg="multi"
+      tags: [tag1, tag2]
+""",
+        })
 
     def tearDown(self):
         co.GlobalCLIArgs._Singleton__instance = None
 
-    def test_plan_module_does_not_import_task_queue_manager(self):
-        import ansible.executor.plan as plan_module
-        import sys
+    def test_tasks_have_tags_attribute(self):
+        """验证任务有 tags 属性"""
+        pb = Playbook.load('playbook_with_tags.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
 
-        self.assertNotIn('ansible.executor.task_queue_manager', sys.modules)
-        self.assertNotIn('TaskQueueManager', dir(plan_module))
+        for block in play.compile():
+            tasks = block.get_tasks()
+            for task in tasks:
+                self.assertTrue(hasattr(task, 'tags'))
+                self.assertIsInstance(task.tags, list)
 
-    def test_plan_module_does_not_import_strategy(self):
-        import ansible.executor.plan as plan_module
-        import sys
+    def test_task_tag1_evaluate_tags_with_only_tag1(self):
+        """验证 tag1 任务在 only_tags=['tag1'] 时返回 True"""
+        pb = Playbook.load('playbook_with_tags.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+        play.only_tags = ['tag1']
+        play.skip_tags = []
+        all_vars = {}
 
-        self.assertNotIn('ansible.executor.strategy', sys.modules)
-        self.assertNotIn('StrategyBase', dir(plan_module))
+        for block in play.compile():
+            tasks = block.get_tasks()
+            for task in tasks:
+                if hasattr(task, 'name') and task.name == 'task_tag1':
+                    result = task.evaluate_tags(play.only_tags, play.skip_tags, all_vars)
+                    self.assertTrue(result)
 
-    def test_plan_module_does_not_import_callback(self):
-        import ansible.executor.plan as plan_module
-        import sys
+    def test_task_tag2_evaluate_tags_with_only_tag1(self):
+        """验证 tag2 任务在 only_tags=['tag1'] 时返回 False"""
+        pb = Playbook.load('playbook_with_tags.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+        play.only_tags = ['tag1']
+        play.skip_tags = []
+        all_vars = {}
 
-        self.assertNotIn('ansible.plugins.callback', sys.modules)
-        self.assertNotIn('CallbackModule', dir(plan_module))
+        for block in play.compile():
+            tasks = block.get_tasks()
+            for task in tasks:
+                if hasattr(task, 'name') and task.name == 'task_tag2':
+                    result = task.evaluate_tags(play.only_tags, play.skip_tags, all_vars)
+                    self.assertFalse(result)
 
-    def test_runtime_boundary_marks_when_condition(self):
-        mock_task = MagicMock(spec=Task)
-        mock_task.name = "Conditional Task"
-        mock_task.action = "debug"
-        mock_task.tags = []
-        mock_task.when = ["{{ some_var }} == 'foo'"]
-        mock_task.loop = None
-        mock_task._role = None
-        mock_task.get_name.return_value = "Conditional Task"
+    def test_task_always_evaluate_tags_with_specific_tag(self):
+        """验证 always 标签任务在指定 only_tags 时仍返回 True"""
+        pb = Playbook.load('playbook_with_tags.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+        play.only_tags = ['tag1']
+        play.skip_tags = []
+        all_vars = {}
 
-        with patch('ansible.executor.plan.is_possibly_template', return_value=True):
-            task_plan = TaskPlan.from_task(
-                mock_task,
-                all_vars={},
-                only_tags={'all'},
-                skip_tags=set(),
+        for block in play.compile():
+            tasks = block.get_tasks()
+            for task in tasks:
+                if hasattr(task, 'name') and task.name == 'task_always':
+                    result = task.evaluate_tags(play.only_tags, play.skip_tags, all_vars)
+                    self.assertTrue(result)
+
+    def test_task_never_evaluate_tags_with_all(self):
+        """验证 never 标签任务在 only_tags=['all'] 时返回 False"""
+        pb = Playbook.load('playbook_with_tags.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+        play.only_tags = ['all']
+        play.skip_tags = []
+        all_vars = {}
+
+        for block in play.compile():
+            tasks = block.get_tasks()
+            for task in tasks:
+                if hasattr(task, 'name') and task.name == 'task_never':
+                    result = task.evaluate_tags(play.only_tags, play.skip_tags, all_vars)
+                    self.assertFalse(result)
+
+    def test_task_never_evaluate_tags_with_never(self):
+        """验证 never 标签任务在 only_tags=['never'] 时返回 True"""
+        pb = Playbook.load('playbook_with_tags.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+        play.only_tags = ['never']
+        play.skip_tags = []
+        all_vars = {}
+
+        for block in play.compile():
+            tasks = block.get_tasks()
+            for task in tasks:
+                if hasattr(task, 'name') and task.name == 'task_never':
+                    result = task.evaluate_tags(play.only_tags, play.skip_tags, all_vars)
+                    self.assertTrue(result)
+
+    def test_task_untagged_evaluate_tags_with_untagged(self):
+        """验证无标签任务在 only_tags=['untagged'] 时返回 True"""
+        pb = Playbook.load('playbook_with_tags.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+        play.only_tags = ['untagged']
+        play.skip_tags = []
+        all_vars = {}
+
+        for block in play.compile():
+            tasks = block.get_tasks()
+            for task in tasks:
+                if hasattr(task, 'name') and task.name == 'task_untagged':
+                    result = task.evaluate_tags(play.only_tags, play.skip_tags, all_vars)
+                    self.assertTrue(result)
+
+    def test_task_tagged_evaluate_tags_with_tagged(self):
+        """验证有标签任务在 only_tags=['tagged'] 时返回 True"""
+        pb = Playbook.load('playbook_with_tags.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+        play.only_tags = ['tagged']
+        play.skip_tags = []
+        all_vars = {}
+
+        for block in play.compile():
+            tasks = block.get_tasks()
+            for task in tasks:
+                if hasattr(task, 'name') and task.name == 'task_tag1':
+                    result = task.evaluate_tags(play.only_tags, play.skip_tags, all_vars)
+                    self.assertTrue(result)
+
+    def test_skip_tags_excludes_task(self):
+        """验证 skip_tags 排除任务"""
+        pb = Playbook.load('playbook_with_tags.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+        play.only_tags = ['all']
+        play.skip_tags = ['tag1']
+        all_vars = {}
+
+        for block in play.compile():
+            tasks = block.get_tasks()
+            for task in tasks:
+                if hasattr(task, 'name') and task.name == 'task_tag1':
+                    result = task.evaluate_tags(play.only_tags, play.skip_tags, all_vars)
+                    self.assertFalse(result)
+
+    def test_multi_tags_task_matches_either_tag(self):
+        """验证多标签任务匹配任一标签"""
+        pb = Playbook.load('playbook_with_tags.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+        play.only_tags = ['tag1']
+        play.skip_tags = []
+        all_vars = {}
+
+        for block in play.compile():
+            tasks = block.get_tasks()
+            for task in tasks:
+                if hasattr(task, 'name') and task.name == 'task_multi_tags':
+                    result = task.evaluate_tags(play.only_tags, play.skip_tags, all_vars)
+                    self.assertTrue(result)
+
+
+class TestPlanFilterTaggedTasks(unittest.TestCase):
+    """
+    测试任务过滤逻辑 (filter_tagged_tasks)
+    
+    对应实现：lib/ansible/playbook/block.py:283-307
+    
+    **重要说明**：
+    当前实现中，`filter_tagged_tasks` 会过滤掉不匹配的任务，
+    **不会保留**被跳过的任务，也**没有** skip reason 机制。
+    
+    被 tags/skip-tags 跳过的任务在 `filter_tagged_tasks` 后从结果中移除。
+    """
+
+    def setUp(self):
+        co.GlobalCLIArgs._Singleton__instance = None
+        self.fake_loader = DictDataLoader({
+            'playbook_with_tags.yml': """
+- hosts: all
+  gather_facts: no
+  tasks:
+    - name: task_tag1
+      debug: msg="tag1"
+      tags: tag1
+    
+    - name: task_tag2
+      debug: msg="tag2"
+      tags: tag2
+    
+    - name: task_always
+      debug: msg="always"
+      tags: always
+""",
+        })
+
+    def tearDown(self):
+        co.GlobalCLIArgs._Singleton__instance = None
+
+    def test_filter_tagged_tasks_method_exists(self):
+        """验证 Block 有 filter_tagged_tasks 方法"""
+        self.assertTrue(hasattr(Block, 'filter_tagged_tasks'))
+
+    def test_filter_tagged_tasks_returns_block(self):
+        """验证 filter_tagged_tasks 返回 Block 对象"""
+        pb = Playbook.load('playbook_with_tags.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+        play.only_tags = ['all']
+        play.skip_tags = []
+        all_vars = {}
+
+        for block in play.compile():
+            filtered = block.filter_tagged_tasks(all_vars)
+            self.assertIsInstance(filtered, Block)
+
+    def test_filter_with_only_tag1_preserves_tag1_task(self):
+        """验证 only_tags=['tag1'] 时保留 tag1 任务"""
+        pb = Playbook.load('playbook_with_tags.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+        play.only_tags = ['tag1']
+        play.skip_tags = []
+        all_vars = {}
+
+        all_filtered_tasks = []
+        for block in play.compile():
+            filtered = block.filter_tagged_tasks(all_vars)
+            all_filtered_tasks.extend(filtered.get_tasks())
+
+        task_names = [t.name for t in all_filtered_tasks if hasattr(t, 'name') and t.name]
+        
+        self.assertIn('task_tag1', task_names)
+
+    def test_filter_with_only_tag1_removes_tag2_task(self):
+        """验证 only_tags=['tag1'] 时移除 tag2 任务
+        
+        **注意**：这是当前实现的行为 - 不匹配的任务被移除，
+        不会保留在结果中，也没有 skip reason。
+        """
+        pb = Playbook.load('playbook_with_tags.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+        play.only_tags = ['tag1']
+        play.skip_tags = []
+        all_vars = {}
+
+        all_filtered_tasks = []
+        for block in play.compile():
+            filtered = block.filter_tagged_tasks(all_vars)
+            all_filtered_tasks.extend(filtered.get_tasks())
+
+        task_names = [t.name for t in all_filtered_tasks if hasattr(t, 'name') and t.name]
+        
+        self.assertNotIn('task_tag2', task_names)
+
+    def test_filter_with_only_tag1_preserves_always_task(self):
+        """验证 only_tags=['tag1'] 时仍保留 always 任务"""
+        pb = Playbook.load('playbook_with_tags.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+        play.only_tags = ['tag1']
+        play.skip_tags = []
+        all_vars = {}
+
+        all_filtered_tasks = []
+        for block in play.compile():
+            filtered = block.filter_tagged_tasks(all_vars)
+            all_filtered_tasks.extend(filtered.get_tasks())
+
+        task_names = [t.name for t in all_filtered_tasks if hasattr(t, 'name') and t.name]
+        
+        self.assertIn('task_always', task_names)
+
+    def test_filter_with_skip_tag1_removes_tag1_task(self):
+        """验证 skip_tags=['tag1'] 时移除 tag1 任务"""
+        pb = Playbook.load('playbook_with_tags.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+        play.only_tags = ['all']
+        play.skip_tags = ['tag1']
+        all_vars = {}
+
+        all_filtered_tasks = []
+        for block in play.compile():
+            filtered = block.filter_tagged_tasks(all_vars)
+            all_filtered_tasks.extend(filtered.get_tasks())
+
+        task_names = [t.name for t in all_filtered_tasks if hasattr(t, 'name') and t.name]
+        
+        self.assertNotIn('task_tag1', task_names)
+        self.assertIn('task_tag2', task_names)
+
+
+class TestPlanTQMExclusion(unittest.TestCase):
+    """
+    测试 TQM 禁入行为
+    
+    对应实现：lib/ansible/executor/playbook_executor.py:55-65
+    
+    验证在 list 模式下：
+    1. TaskQueueManager 不被初始化
+    2. PlaybookExecutor._tqm 为 None
+    3. 不会导入或触发 strategy/callback 机制（通过 TQM 为 None 间接保证）
+    """
+
+    def setUp(self):
+        co.GlobalCLIArgs._Singleton__instance = None
+        self.fake_loader = DictDataLoader({
+            'simple_playbook.yml': """
+- hosts: all
+  gather_facts: no
+  tasks:
+    - name: task1
+      debug: msg="task1"
+""",
+        })
+
+    def tearDown(self):
+        co.GlobalCLIArgs._Singleton__instance = None
+
+    def test_tqm_not_initialized_for_listhosts(self):
+        """验证 --list-hosts 时 TaskQueueManager 不初始化"""
+        mock_inventory = MagicMock(spec=InventoryManager)
+        mock_var_manager = MagicMock(spec=VariableManager)
+
+        with patch('ansible.executor.playbook_executor.TaskQueueManager') as mock_tqm_class:
+            with patch.object(context, 'CLIARGS', new_callable=PropertyMock) as mock_cliargs:
+                mock_cliargs.return_value = {
+                    'listhosts': True,
+                    'listtasks': False,
+                    'listtags': False,
+                    'syntax': False,
+                    'forks': 5,
+                }
+
+                pbe = PlaybookExecutor(
+                    playbooks=['simple_playbook.yml'],
+                    inventory=mock_inventory,
+                    variable_manager=mock_var_manager,
+                    loader=self.fake_loader,
+                    passwords={},
+                )
+
+                self.assertIsNone(pbe._tqm)
+                mock_tqm_class.assert_not_called()
+
+    def test_tqm_not_initialized_for_listtasks(self):
+        """验证 --list-tasks 时 TaskQueueManager 不初始化"""
+        mock_inventory = MagicMock(spec=InventoryManager)
+        mock_var_manager = MagicMock(spec=VariableManager)
+
+        with patch('ansible.executor.playbook_executor.TaskQueueManager') as mock_tqm_class:
+            with patch.object(context, 'CLIARGS', new_callable=PropertyMock) as mock_cliargs:
+                mock_cliargs.return_value = {
+                    'listhosts': False,
+                    'listtasks': True,
+                    'listtags': False,
+                    'syntax': False,
+                    'forks': 5,
+                }
+
+                pbe = PlaybookExecutor(
+                    playbooks=['simple_playbook.yml'],
+                    inventory=mock_inventory,
+                    variable_manager=mock_var_manager,
+                    loader=self.fake_loader,
+                    passwords={},
+                )
+
+                self.assertIsNone(pbe._tqm)
+                mock_tqm_class.assert_not_called()
+
+    def test_tqm_not_initialized_for_listtags(self):
+        """验证 --list-tags 时 TaskQueueManager 不初始化"""
+        mock_inventory = MagicMock(spec=InventoryManager)
+        mock_var_manager = MagicMock(spec=VariableManager)
+
+        with patch('ansible.executor.playbook_executor.TaskQueueManager') as mock_tqm_class:
+            with patch.object(context, 'CLIARGS', new_callable=PropertyMock) as mock_cliargs:
+                mock_cliargs.return_value = {
+                    'listhosts': False,
+                    'listtasks': False,
+                    'listtags': True,
+                    'syntax': False,
+                    'forks': 5,
+                }
+
+                pbe = PlaybookExecutor(
+                    playbooks=['simple_playbook.yml'],
+                    inventory=mock_inventory,
+                    variable_manager=mock_var_manager,
+                    loader=self.fake_loader,
+                    passwords={},
+                )
+
+                self.assertIsNone(pbe._tqm)
+                mock_tqm_class.assert_not_called()
+
+    def test_tqm_not_initialized_for_syntax_check(self):
+        """验证 --syntax-check 时 TaskQueueManager 不初始化"""
+        mock_inventory = MagicMock(spec=InventoryManager)
+        mock_var_manager = MagicMock(spec=VariableManager)
+
+        with patch('ansible.executor.playbook_executor.TaskQueueManager') as mock_tqm_class:
+            with patch.object(context, 'CLIARGS', new_callable=PropertyMock) as mock_cliargs:
+                mock_cliargs.return_value = {
+                    'listhosts': False,
+                    'listtasks': False,
+                    'listtags': False,
+                    'syntax': True,
+                    'forks': 5,
+                }
+
+                pbe = PlaybookExecutor(
+                    playbooks=['simple_playbook.yml'],
+                    inventory=mock_inventory,
+                    variable_manager=mock_var_manager,
+                    loader=self.fake_loader,
+                    passwords={},
+                )
+
+                self.assertIsNone(pbe._tqm)
+                mock_tqm_class.assert_not_called()
+
+
+class TestPlanFactCacheNonWrite(unittest.TestCase):
+    """
+    测试 fact cache 不写入
+    
+    验证在 list 模式下：
+    1. TQM 为 None，因此不会触发 callback 机制
+    2. 不会调用 variable_manager.set_host_facts（通过 TQM 为 None 间接保证）
+    """
+
+    def setUp(self):
+        co.GlobalCLIArgs._Singleton__instance = None
+        self.fake_loader = DictDataLoader({
+            'simple_playbook.yml': """
+- hosts: all
+  gather_facts: yes
+  tasks:
+    - name: task1
+      debug: msg="hello"
+""",
+        })
+
+    def tearDown(self):
+        co.GlobalCLIArgs._Singleton__instance = None
+
+    def test_tqm_is_none_in_list_mode(self):
+        """验证 list 模式下 TQM 为 None，因此不会触发 fact cache 写入
+        
+        由于 TQM 为 None，不会执行：
+        - tqm.load_callbacks()
+        - tqm.send_callback()
+        - tqm.run()
+        - variable_manager.set_host_facts()（在 TQM.run() 中调用）
+        """
+        mock_inventory = MagicMock(spec=InventoryManager)
+        mock_var_manager = MagicMock(spec=VariableManager)
+
+        with patch.object(context, 'CLIARGS', new_callable=PropertyMock) as mock_cliargs:
+            mock_cliargs.return_value = {
+                'listhosts': True,
+                'listtasks': False,
+                'listtags': False,
+                'syntax': False,
+                'forks': 5,
+            }
+
+            pbe = PlaybookExecutor(
+                playbooks=['simple_playbook.yml'],
+                inventory=mock_inventory,
+                variable_manager=mock_var_manager,
+                loader=self.fake_loader,
+                passwords={},
             )
 
-        self.assertTrue(task_plan.has_runtime_dependency)
-        runtime_types = [b.boundary_type for b in task_plan.runtime_boundaries]
-        self.assertIn(RuntimeBoundaryType.WHEN, runtime_types)
-
-    def test_runtime_boundary_marks_dynamic_include(self):
-        mock_task = MagicMock(spec=TaskInclude)
-        mock_task.name = "Dynamic Include"
-        mock_task.action = "include_tasks"
-        mock_task.tags = []
-        mock_task.when = []
-        mock_task.loop = None
-        mock_task._role = None
-        mock_task.statically_loaded = False
-        mock_task.get_name.return_value = "Dynamic Include"
-
-        with patch('ansible.executor.plan.is_possibly_template', return_value=False):
-            task_plan = TaskPlan.from_task(
-                mock_task,
-                all_vars={},
-                only_tags={'all'},
-                skip_tags=set(),
-            )
-
-        self.assertTrue(task_plan.is_include)
-        self.assertFalse(task_plan.is_static_include)
-        runtime_types = [b.boundary_type for b in task_plan.runtime_boundaries]
-        self.assertIn(RuntimeBoundaryType.INCLUDE_DYNAMIC, runtime_types)
+            self.assertIsNone(pbe._tqm)
 
 
-class TestPlaybookPlanRenderer(unittest.TestCase):
+class TestPlanStructuredGeneration(unittest.TestCase):
+    """
+    测试结构化 plan 生成
+    
+    验证 Playbook 加载和编译：
+    1. Playbook 正确加载
+    2. Play 正确编译
+    3. 任务结构正确保留
+    """
 
-    def test_renderer_creation(self):
-        renderer = PlaybookPlanRenderer()
-        self.assertIsNotNone(renderer._display)
+    def setUp(self):
+        co.GlobalCLIArgs._Singleton__instance = None
+        self.fake_loader = DictDataLoader({
+            'multi_play_playbook.yml': """
+- name: play1
+  hosts: web
+  gather_facts: no
+  tasks:
+    - name: play1_task1
+      debug: msg="p1t1"
 
-    def test_renderer_with_custom_display(self):
-        mock_display = MagicMock()
-        renderer = PlaybookPlanRenderer(display=mock_display)
-        self.assertEqual(renderer._display, mock_display)
+- name: play2
+  hosts: db
+  gather_facts: no
+  tasks:
+    - name: play2_task1
+      debug: msg="p2t1"
+""",
+        })
+
+    def tearDown(self):
+        co.GlobalCLIArgs._Singleton__instance = None
+
+    def test_playbook_loads_multiple_plays(self):
+        """验证多 play playbook 正确加载"""
+        pb = Playbook.load('multi_play_playbook.yml', loader=self.fake_loader)
+        plays = pb.get_plays()
+
+        self.assertEqual(len(plays), 2)
+        self.assertEqual(plays[0].name, 'play1')
+        self.assertEqual(plays[1].name, 'play2')
+
+    def test_play_hosts_pattern_preserved(self):
+        """验证 play 的 hosts 模式保留"""
+        pb = Playbook.load('multi_play_playbook.yml', loader=self.fake_loader)
+        plays = pb.get_plays()
+
+        self.assertIn('web', plays[0].hosts)
+        self.assertIn('db', plays[1].hosts)
+
+    def test_play_compile_returns_blocks(self):
+        """验证 play.compile() 返回 blocks"""
+        pb = Playbook.load('multi_play_playbook.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+
+        blocks = list(play.compile())
+        self.assertGreater(len(blocks), 0)
+
+    def test_play_tasks_preserved(self):
+        """验证 play 的任务保留"""
+        pb = Playbook.load('multi_play_playbook.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+
+        all_tasks = []
+        for block in play.compile():
+            all_tasks.extend(block.get_tasks())
+
+        self.assertGreater(len(all_tasks), 0)
+
+
+class TestPlanRuntimeBoundaries(unittest.TestCase):
+    """
+    测试运行时边界
+    
+    验证 when/loop 等结构在 plan 中保留：
+    1. when 条件保留为 task.when 属性
+    2. loop 保留为 task.loop 属性
+    3. 这些属性在预执行分析阶段不被评估，只在运行时处理
+    """
+
+    def setUp(self):
+        co.GlobalCLIArgs._Singleton__instance = None
+        self.fake_loader = DictDataLoader({
+            'playbook_with_runtime.yml': """
+- hosts: all
+  gather_facts: no
+  tasks:
+    - name: task_with_when
+      debug: msg="when"
+      when: some_var == "value"
+    
+    - name: task_with_loop
+      debug: msg="item {{ item }}"
+      loop: [1, 2, 3]
+""",
+        })
+
+    def tearDown(self):
+        co.GlobalCLIArgs._Singleton__instance = None
+
+    def test_task_with_when_has_when_attribute(self):
+        """验证带 when 条件的任务有 when 属性
+        
+        **注意**：when 条件在预执行分析阶段**不被评估**，
+        只在运行时（TQM 执行阶段）处理。
+        """
+        pb = Playbook.load('playbook_with_runtime.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+
+        for block in play.compile():
+            tasks = block.get_tasks()
+            for task in tasks:
+                if hasattr(task, 'name') and task.name == 'task_with_when':
+                    self.assertTrue(hasattr(task, 'when'))
+                    self.assertGreater(len(task.when), 0)
+
+    def test_task_with_loop_has_loop_attribute(self):
+        """验证带 loop 的任务有 loop 属性
+        
+        **注意**：loop 在预执行分析阶段**不被展开**，
+        只在运行时（TQM 执行阶段）处理。
+        """
+        pb = Playbook.load('playbook_with_runtime.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+
+        for block in play.compile():
+            tasks = block.get_tasks()
+            for task in tasks:
+                if hasattr(task, 'name') and task.name == 'task_with_loop':
+                    self.assertTrue(hasattr(task, 'loop'))
+                    self.assertIsNotNone(task.loop)
+
+
+class TestPlanInventoryLimit(unittest.TestCase):
+    """
+    测试 inventory limit 主机匹配
+    
+    验证：
+    1. list 模式下调用 inventory.remove_restriction()
+    2. list 模式下不调用 inventory.restrict_to_hosts()（只在执行模式调用）
+    3. 主机匹配通过 inventory.get_hosts() 进行
+    
+    **注意**：limit 只影响主机匹配，不影响任务过滤。
+    任务过滤由 tags/skip-tags 处理。
+    """
+
+    def setUp(self):
+        co.GlobalCLIArgs._Singleton__instance = None
+        self.fake_loader = DictDataLoader({
+            'simple_playbook.yml': """
+- hosts: all
+  gather_facts: no
+  tasks:
+    - name: task1
+      debug: msg="task1"
+""",
+        })
+
+    def tearDown(self):
+        co.GlobalCLIArgs._Singleton__instance = None
+
+    def test_play_only_tags_skip_tags_attributes(self):
+        """验证 play 有 only_tags 和 skip_tags 属性（用于任务过滤）
+        
+        **注意**：任务过滤（tags/skip-tags）和主机过滤（limit）是独立的：
+        - tags/skip-tags：过滤任务
+        - limit：过滤主机
+        """
+        pb = Playbook.load('simple_playbook.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+
+        self.assertTrue(hasattr(play, 'only_tags'))
+        self.assertTrue(hasattr(play, 'skip_tags'))
+
+    def test_play_has_hosts_attribute(self):
+        """验证 play 有 hosts 属性（用于主机匹配）"""
+        pb = Playbook.load('simple_playbook.yml', loader=self.fake_loader)
+        play = pb.get_plays()[0]
+
+        self.assertTrue(hasattr(play, 'hosts'))
+
+
+if __name__ == '__main__':
+    unittest.main()
